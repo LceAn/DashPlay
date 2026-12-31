@@ -139,6 +139,12 @@ Android phones and TV boxes use the same APK. Phones support wireless CarPlay on
 - `run-receiver.py` writes the receiver configuration and starts PlayPort through `launcher/onecloud/Launcher.java`; `diagnostics.py` records Wi-Fi, temperature and playback statistics to `state/diag/` every 10 s, and the full logs of each boot go to `state/logs/` (kept across power cuts; the settings page offers a diagnostics download).
 - Firmware and installation: `scripts/onecloud/firmware/README.md`. `build-bundle.sh` makes the install bundle from this repository alone, `install.sh` installs it on Armbian, `prepare-image.sh` removes all personal data, and `pack-image.sh` rebuilds the OneCloud burn image.
 
+### Sharing stutter or disconnect diagnostics
+
+In **Advanced** (高级), choose **Download performance summary** (下载性能摘要). The receiver creates `dashplay-metrics.txt` locally. Its first JSON line counts usable `samples` and `skipped` records. The remaining lines follow capture order and can include uptime in seconds, temperature, free memory, radio signal, latency, retransmissions and counts of warning, error and viewer samples. Missing measurements are omitted. The summary includes only selected numeric fields and counts, leaving out messages, device labels, addresses and request paths.
+
+**Download raw diagnostics** (下载原始诊断记录) keeps the existing `/diag.txt` download available for investigating individual messages. Review it for personal information before sharing. Both options save a file to your browser.
+
 ## Running (OpenWrt)
 
 - `supervisor_openwrt.py` and `platform_openwrt.py`: the supervisor and platform layer on OpenWrt. They only read OpenWrt's network (`ubus`), hand the chosen Wi-Fi to the iPhone over Bluetooth and follow it when it changes; without Bluetooth only wired CarPlay is offered. `board_zte_f50.py`: the ZTE F50's built-in Bluetooth bring-up with its own BlueZ. Packaging, installation and use: [openwrt-dashplay](https://github.com/yizhixiaoheigou/openwrt-dashplay).

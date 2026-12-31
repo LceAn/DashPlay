@@ -3,11 +3,14 @@ full logs of each boot in state/logs/ (LogMirror).
 
 In the car the box is simply switched off, and Armbian keeps /var/log in RAM, so the journal of a
 drive was lost (2026-10-11: the boots of a laggy test drive kept 3 s each). This log is written
-straight to the eMMC and fsynced. Each line holds the box side (Wi-Fi link, USB dongle resets, load,
+straight to the eMMC. The full log mirror syncs changes, while samples use normal writeback. Each line holds the box side (Wi-Fi link, USB dongle resets, load,
 temperature, memory) and the noteworthy receiver log lines since the previous line, including the
 viewer's own playback numbers ("viewer stats"). Two files of at most MAX_BYTES each are kept.
 """
 import json
+import math
+import tempfile
+from collections import deque
 import os
 from pathlib import Path
 import re
@@ -27,26 +30,117 @@ KEEP = re.compile(r"viewer stats|Receive: (video|audio)|session (active|ended)|d
                   r"|accepted by the iPhone|CarPlay is live|rejecting|WARN|ERROR|^boot ")
 
 
+# Both the sampler and HTTP check handlers construct DiagLog objects.
+_DIAG_LOCK = threading.Lock()
+TAIL_CHUNK = 2_000_000
+MIRROR_CHUNK = 4_000_000
+
+
+def _write_all(fd, data):
+    remaining = memoryview(data)
+    while remaining:
+        written = os.write(fd, remaining)
+        if not written:
+            raise OSError("short log write")
+        remaining = remaining[written:]
+
+
+def _numbers(obj, fields):
+    if not isinstance(obj, dict):
+        return {}
+    # Reject text, booleans, NaN and infinity. Never pass through unknown
+    # fields, even inside a nested object that was safe in an older version.
+    return {key: obj[key] for key in fields if key in obj and
+            (type(obj[key]) is int or (type(obj[key]) is float and math.isfinite(obj[key])))}
+
+
+def _metrics(row):
+    sample = _numbers(row, ("uptime", "load", "temp_c", "mem_mb", "usb_resets"))
+    for section, keys in (("net", ("tcp_out", "tcp_retrans", "udp_in", "udp_rcvbuf_err")),
+                          ("link", ("freq", "signal", "rx_mbps", "tx_mbps")),
+                          ("phone_rx", ("pkts", "kbps", "tcp_repeats", "max_gap_ms"))):
+        values = _numbers(row.get(section), keys)
+        if values:
+            sample[section] = values
+    for section, keys in (("peers", ("signal", "rx_mbps", "tx_mbps", "tx_packets",
+                                     "tx_retries", "tx_failed", "inactive_ms")),
+                          ("tcp", ("rtt", "rcv_rtt", "retrans", "rx_bytes", "lost"))):
+        entries = row.get(section)
+        if isinstance(entries, list):
+            values = [_numbers(item, keys) for item in entries]
+            if any(values):
+                sample[section] = [v for v in values if v]
+    ping = row.get("ping")
+    if isinstance(ping, dict):
+        for target in ("gateway", "phone"):
+            stats = _numbers(ping.get(target), ("loss", "min", "avg", "max"))
+            if stats:
+                sample.setdefault("ping", {})[target] = stats
+    logs = row.get("log")
+    if isinstance(logs, list):
+        for tag, key in (("WARN", "warnings"), ("ERROR", "errors"), ("viewer stats", "viewer_samples")):
+            count = sum(isinstance(line, str) and tag in line for line in logs)
+            if count:
+                sample.setdefault("events", {})[key] = count
+    return sample
+
+
 class DiagLog:
     def __init__(self, directory: Path, max_bytes=MAX_BYTES):
         self.directory, self.max_bytes = directory, max_bytes
         self.current, self.previous = directory / "diag.jsonl", directory / "diag.1.jsonl"
 
     def append(self, record):
-        self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-        if self.current.exists() and self.current.stat().st_size >= self.max_bytes:
-            self.current.replace(self.previous)
-        fd = os.open(self.current, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-        try:
-            # No fsync per row: this fires every 10 s plus every Tesla check, and a row that reaches
-            # the disk on the kernel's writeback instead of immediately is diagnostics enough.
-            os.write(fd, (json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n").encode())
-        finally:
-            os.close(fd)
+        data = (json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n").encode()
+        if len(data) > self.max_bytes:
+            data = b'{"truncated":true}\n'
+            if len(data) > self.max_bytes:
+                return
+        with _DIAG_LOCK:
+            self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+            if self.current.exists():
+                size = self.current.stat().st_size
+                if size and size + len(data) <= self.max_bytes:
+                    with self.current.open("rb") as tail:
+                        tail.seek(-1, os.SEEK_END)
+                        if tail.read(1) != b"\n":
+                            data = b"\n" + data
+                if size + len(data) > self.max_bytes:
+                    self.current.replace(self.previous)
+                    data = data.lstrip(b"\n")
+            fd = os.open(self.current, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+            try:
+                _write_all(fd, data)
+            finally:
+                os.close(fd)
 
     def text(self):
-        parts = [path.read_text(errors="replace") for path in (self.previous, self.current) if path.exists()]
-        return "".join(parts)
+        with _DIAG_LOCK:
+            parts = []
+            for path in (self.previous, self.current):
+                if path.exists():
+                    text = path.read_text(encoding="utf-8", errors="replace")
+                    if text:
+                        parts.append(text if text.endswith("\n") else text + "\n")
+            return "".join(parts)
+
+    def metrics(self):
+        """Local, numeric-only JSONL. Never include identifiers or raw messages."""
+        lines, skipped = [], 0
+        for line in self.text().split("\n"):
+            if not line:
+                continue
+            try:
+                row = json.loads(line)
+            except (ValueError, RecursionError):
+                row = None
+            sample = _metrics(row) if isinstance(row, dict) else None
+            if sample:
+                lines.append(json.dumps(sample, allow_nan=False, separators=(",", ":")))
+            else:
+                skipped += 1
+        header = {"format": "dashplay-metrics-v1", "samples": len(lines), "skipped": skipped}
+        return "\n".join([json.dumps(header, separators=(",", ":")), *lines]) + "\n"
 
 
 class LogTail:
@@ -54,20 +148,30 @@ class LogTail:
 
     def __init__(self, path: Path):
         self.path, self.offset, self.inode = path, 0, None
+        self.discard = False
 
     def read(self):
         try:
-            stat = self.path.stat()
+            with self.path.open("rb") as log:
+                stat = os.fstat(log.fileno())
+                if stat.st_ino != self.inode or stat.st_size < self.offset:
+                    self.inode, self.offset, self.discard = stat.st_ino, 0, False
+                log.seek(self.offset)
+                data = log.read(TAIL_CHUNK)
         except OSError:
             return []
-        if stat.st_ino != self.inode or stat.st_size < self.offset:
-            self.inode, self.offset = stat.st_ino, 0
-        with self.path.open("rb") as log:
-            log.seek(self.offset)
-            data = log.read(2_000_000)
-        end = data.rfind(b"\n") + 1   # keep a partial last line for the next read
+        end = data.rfind(b"\n") + 1
+        if not end:
+            # A record longer than our entire read budget must not pin the
+            # sampler forever. Drop its continuation through the first LF.
+            if len(data) == TAIL_CHUNK:
+                self.offset += len(data)
+                self.discard = True
+            return []
+        start = data.find(b"\n") + 1 if self.discard else 0
+        self.discard = False
         self.offset += end
-        return data[:end].decode(errors="replace").splitlines()
+        return data[start:end].decode(errors="replace").splitlines()
 
 
 LOG_BOOTS = 8                 # boots whose full logs are kept
@@ -88,6 +192,8 @@ class LogMirror:
         self.directory = root / boot_id[:8]
         self.state_file = self.directory / ".offsets.json"
         self.cursor = self.directory / ".journal-cursor"
+        self.dirty = set()
+        self.pending = False
 
     def prune(self):
         boots = sorted((d for d in self.root.iterdir() if d.is_dir() and d != self.directory),
@@ -97,9 +203,28 @@ class LogMirror:
 
     def load(self):
         try:
-            return json.loads(self.state_file.read_text())
-        except (OSError, ValueError):
+            saved = json.loads(self.state_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError, RecursionError):
             return {}
+        if not isinstance(saved, dict):
+            return {}
+        return {name: tuple(pair) for name, pair in saved.items()
+                if isinstance(pair, list) and len(pair) == 2
+                and all(type(value) is int and 0 <= value < 2**64 for value in pair)}
+
+    def checkpoint(self, offsets):
+        # Publish only after mirrored data has been synced. A write or rename
+        # failure leaves the last readable checkpoint and pending work intact.
+        tmp = tempfile.NamedTemporaryFile(dir=self.directory, prefix=".offsets-", delete=False)
+        try:
+            with tmp:
+                tmp.write(json.dumps(offsets).encode())
+                tmp.flush()
+                os.fsync(tmp.fileno())
+            os.replace(tmp.name, self.state_file)
+        finally:
+            Path(tmp.name).unlink(missing_ok=True)
+        self.pending = False
 
     def append(self, name, data, handles):
         target = self.directory / name
@@ -110,43 +235,60 @@ class LogMirror:
         if size >= LOG_FILE_MAX:
             return
         if size + len(data) > LOG_FILE_MAX:
-            data = data[:LOG_FILE_MAX - size] + b"\n[log mirror: size limit reached]\n"
+            marker = b"\n[log mirror: size limit reached]\n"
+            available = LOG_FILE_MAX - size
+            data = data[:max(0, available - len(marker))] + marker[:available]
         fd = handles.get(name)
         if fd is None:
             # O_CLOEXEC: the supervisor re-execs itself on network changes; the mirror's handles must not
             # leak into every following process (they were inheritable os.open descriptors).
             fd = handles[name] = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_APPEND |
                                          getattr(os, "O_CLOEXEC", 0), 0o600)
-        os.write(fd, data)
+        self.dirty.add(name)
+        _write_all(fd, data)
 
     def cycle(self, offsets, handles):
         for path in sorted(self.run.glob("*.log")):
             key = path.name
             try:
-                stat = path.stat()
-            except OSError:
-                continue
-            inode, offset = offsets.get(key, (None, 0))
-            if inode != stat.st_ino or stat.st_size < offset:
-                if inode is not None:
-                    self.append(key, f"[log mirror: {key} restarted]\n".encode(), handles)
-                offset = 0
-            if stat.st_size > offset:
+                # Idle devices may keep many logs open all day. Recheck the
+                # opened file if anything did change (it can rotate at open).
+                current = path.stat()
+                if offsets.get(key) == (current.st_ino, current.st_size):
+                    continue
                 with path.open("rb") as log:
-                    log.seek(offset)
-                    data = log.read(4_000_000)
-                end = data.rfind(b"\n") + 1
-                if end:
-                    self.append(key, data[:end], handles)
-                    offset += end
-            offsets[key] = (stat.st_ino, offset)
+                    stat = os.fstat(log.fileno())
+                    inode, offset = offsets.get(key, (None, 0))
+                    if inode != stat.st_ino or stat.st_size < offset:
+                        if inode is not None:
+                            self.append(key, f"[log mirror: {key} restarted]\n".encode(), handles)
+                        offset = 0
+                    if stat.st_size > offset:
+                        log.seek(offset)
+                        data = log.read(MIRROR_CHUNK)
+                        end = data.rfind(b"\n") + 1
+                        # Normally keep the partial line for the next cycle.
+                        # Stream very long records in chunks instead of stalling.
+                        if not end and len(data) == MIRROR_CHUNK:
+                            end = len(data)
+                        if end:
+                            self.append(key, data[:end], handles)
+                            offset += end
+            except FileNotFoundError:
+                continue  # source rotated before open
+            position = (stat.st_ino, offset)
+            if offsets.get(key) != position:
+                offsets[key] = position
+                self.pending = True
         journal = self.journal and subprocess.run(["journalctl", "-b", "-o", "short-monotonic", "--no-pager", "-q",
                                                    f"--cursor-file={self.cursor}"], capture_output=True, timeout=20).stdout
         if journal:
             self.append("journal.log", journal, handles)
-        for fd in handles.values():
-            os.fsync(fd)
-        self.state_file.write_text(json.dumps(offsets))
+        for name in sorted(self.dirty):
+            os.fsync(handles[name])
+            self.dirty.discard(name)
+        if self.pending:
+            self.checkpoint(offsets)
 
     def start(self, stopped, interval=MIRROR_INTERVAL):
         self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -167,6 +309,12 @@ class LogMirror:
                 self.cycle(offsets, handles)   # what the shutdown itself logged
             except Exception:
                 pass
+            finally:
+                for fd in handles.values():
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
 
         threading.Thread(target=loop, name="log-mirror", daemon=True).start()
 
@@ -305,8 +453,7 @@ def phone_traffic(interface, address, seconds=4.0):
 
 
 def keep(lines, limit=MAX_LINES):
-    kept = [line.strip()[:300] for line in lines if KEEP.search(line)]
-    return kept[-limit:]
+    return list(deque((line.strip()[:300] for line in lines if KEEP.search(line)), maxlen=limit))
 
 
 def start(stopped, log: DiagLog, receiver_log: Path, platform, status, interval=INTERVAL, state: Path = None,

@@ -155,8 +155,14 @@ sh scripts/onecloud/firmware/build-bundle.sh dashplay-bundle.tar   # 程序包�
 - `setup_wizard.py`、`settings_page.py`、`settings_ui.py`：首次设置（使用方式 → 网络 → iPhone）与盒子设置页；`phone-presence.py`、`pairing_window.py`、`pair-phone.py`：多部 iPhone 的添加与轮换（无线）。
 - `linux/bt-bridge/`：PlayPort 的 Linux 蓝牙桥，通过 BlueZ D-Bus 建立 iAP2 RFCOMM；`BT_BRIDGE_READY_WAIT` 允许在蓝牙晚于接收服务就绪时等待。
 - `iphone-usb-bridge.py`：有线 CarPlay 的 USB 侧——把 iPhone 切到 CarPlay 配置、转发 USBMUX、在用户态桥接 NCM 网卡；iPhone 第一次插上时点「信任」，信任记录按 iPhone 分别保存。
-- `run-receiver.py` 生成接收配置并通过 `launcher/onecloud/Launcher.java` 启动 PlayPort；`diagnostics.py` 每 10 秒把网卡、温度、播放统计写入 `state/diag/`，每次开机的完整日志存在 `state/logs/`（断电不丢，设置页可下载诊断记录）。
+- `run-receiver.py` 生成接收配置并通过 `launcher/onecloud/Launcher.java` 启动 PlayPort；`diagnostics.py` 每 10 秒把网卡、温度、播放统计写入 `state/diag/`，每次开机的完整日志存在 `state/logs/`（分批写入持久存储）。
 - 固件与安装：`scripts/onecloud/firmware/README.md`。`build-bundle.sh` 只用本仓库打安装包，`install.sh` 装到 Armbian 上，`prepare-image.sh` 清除所有个人数据，`pack-image.sh` 重建玩客云线刷包。
+
+### 分享卡顿或断线记录
+
+打开设置页的「高级」，选择「下载性能摘要」。文件 `dashplay-metrics.txt` 在盒子本地生成，每行是一条 JSON。首行给出有效样本数 `samples` 和跳过的记录数 `skipped`，后续按采集顺序列出开机经过的秒数、温度、可用内存、链路信号、延时、重传等已有指标。`events` 统计本轮收集到的警告、错误和播放采样行数。缺失值省略，不代表测得零。摘要只保留指定指标，舍弃原文、设备标识、地址和访问路径。
+
+「下载原始诊断记录」保留原来的 `/diag.txt`，用于核对具体消息。转交前请自行检查其中的个人信息。两种下载都由当前浏览器保存，程序不会把记录发给第三方。
 
 ## 运行（OpenWrt）
 

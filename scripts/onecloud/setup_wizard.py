@@ -132,7 +132,7 @@ def box_hotspot_address(usual, tesla, local_addresses):
     candidates = [SHARED_LAN] + [ipaddress.IPv4Interface(f"100.{n}.0.1/24") for n in range(97, 128)]
     for candidate in candidates:
         if not any(candidate.network.overlaps(network) for network in occupied):
-            warning = None if candidate == SHARED_LAN else f"100.96 网段被占用（{", ".join(str(a) for a in local_addresses)}），热点改用 {candidate.ip}；请重新连接热点"
+            warning = None if candidate == SHARED_LAN else f"100.96 网段被占用（{', '.join(str(a) for a in local_addresses)}），热点改用 {candidate.ip}；请重新连接热点"
             return candidate, warning
     raise RuntimeError("没有可用的特斯拉共享网段；保留域名记录，请断开冲突的上游")
 

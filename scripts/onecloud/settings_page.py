@@ -15,6 +15,7 @@ import json
 import audio_routes
 import os
 from pathlib import Path
+import re
 import secrets
 import threading
 import time
@@ -44,6 +45,22 @@ APPLY_DELAY = 2.0   # let the browser receive the reply before the service resta
 RECEIVER_ONLY = "已保存。CarPlay 几秒后重连一下，WiFi 不断。"
 IDLE_RELEASE_MAX = 86400
 CHECK_LOG_EVERY = 60   # s: one diag line per car connectivity check and reply, repeats counted into the next
+
+
+def _accepts_gzip(header):
+    for item in header.lower().split(","):
+        coding, *params = item.strip().split(";")
+        if coding.strip() != "gzip":
+            continue
+        if not params:
+            return True
+        if len(params) != 1:
+            return False
+        name, _, value = params[0].partition("=")
+        value = value.strip()
+        return bool(name.strip() == "q" and re.fullmatch(r"(?:1(?:\.0{0,3})?|0(?:\.[0-9]{0,3})?)", value)
+                    and float(value) > 0)
+    return False
 
 
 def _load(path: Path):
@@ -256,10 +273,14 @@ class SettingsPage:
                 extra = dict(extra or {})
                 # The pages are large Chinese-text HTML, re-sent on the 3 s auto-refresh: gzip roughly
                 # halves them. Never compress binary bodies (a certificate would not shrink anyway).
-                if (isinstance(body, str) and len(data) > 512
-                        and "gzip" in self.headers.get("Accept-Encoding", "").lower()):
-                    data = zlib.compress(data, 6)
-                    extra["Content-Encoding"] = "gzip"
+                if isinstance(body, str) and len(data) > 512:
+                    extra["Vary"] = "Accept-Encoding"
+                    if _accepts_gzip(self.headers.get("Accept-Encoding", "")):
+                        # A gzip member includes a header, CRC and original size.
+                        # Plain zlib.compress produces a different wire format.
+                        encoder = zlib.compressobj(level=6, wbits=16 + zlib.MAX_WBITS)
+                        data = encoder.compress(data) + encoder.flush()
+                        extra["Content-Encoding"] = "gzip"
                 self.send_response(code)
                 self.send_header("Content-Type", ctype)
                 self.send_header("Content-Length", str(len(data)))
@@ -293,9 +314,16 @@ class SettingsPage:
                                           "application/json")
                     except (ValueError, OSError):
                         return self._send(503, '{"error":"settings unavailable"}', "application/json")
-                if self.path == "/diag.txt":
-                    return self._send(200, diagnostics.DiagLog(page.state / "diag").text(), "text/plain; charset=utf-8",
-                                      {"Content-Disposition": 'attachment; filename="dashplay-diag.txt"'})
+                if self.path in ("/diag-share.txt", "/diag.txt"):
+                    share = self.path == "/diag-share.txt"
+                    log = diagnostics.DiagLog(page.state / "diag")
+                    name = "dashplay-metrics.txt" if share else "dashplay-diag.txt"
+                    try:
+                        body = log.metrics() if share else log.text()
+                    except OSError:
+                        return self._send(503, "暂时无法读取诊断记录", "text/plain; charset=utf-8")
+                    return self._send(200, body, "text/plain; charset=utf-8",
+                                      {"Content-Disposition": f'attachment; filename="{name}"'})
                 if self.path.split("?")[0] != "/":
                     return self._send(404, "not found")
                 try:
@@ -1048,7 +1076,8 @@ class SettingsPage:
         cells = "".join(f'<label class=cell><span class=main><b>{title}</b><span>{escape(text)}</span></span>'
                         f'<input type=checkbox name={key} value=on{" checked" if on(key) else ""}></label>'
                         for key, title, text in rows)
-        return f'<form method=post action=/audio>{ui.hidden(nonce, **({'scope': scope} if scope else {}))}{cells}<button class="cell action">保存</button></form>'
+        hidden = ui.hidden(nonce, **({"scope": scope} if scope else {}))
+        return f'<form method=post action=/audio>{hidden}{cells}<button class="cell action">保存</button></form>'
 
     def save_connection(self, path, form):
         chosen = setup_wizard.options(self.state)
@@ -1534,7 +1563,8 @@ class SettingsPage:
                 and not setup_wizard.options(self.state).get("tesla")):
             reach_foot += ("车机连盒子热点时，盒子默认替车机回答自己的域名；如果车机自带的应用因此上不了网，"
                            "在下面「自己的域名」里关掉「由盒子告诉车机域名在哪」。")
-        advanced = ('<a class=cell href="/diag.txt"><span class=main><b>下载诊断记录</b><span>画面卡顿、断线时，把它交给 AI 助手或开发者分析</span></span><span class=chev></span></a>'
+        advanced = ('<a class=cell href="/diag-share.txt"><span class=main><b>下载性能摘要</b><span>排查卡顿和断线时优先分享这份。只保留数值和事件计数，去掉设备标识与日志原文。</span></span><span class=chev></span></a>'
+                    '<a class=cell href="/diag.txt"><span class=main><b>下载原始诊断记录</b><span>供自己排查。可能包含设备信息、网络地址和访问路径，分享前请先检查。</span></span><span class=chev></span></a>'
                     + self.viewer_port_form(nonce)
                     + ("" if self.managed else
                     f'<form method=post action=/reset>{ui.hidden(nonce)}<button class="cell destructive" '
